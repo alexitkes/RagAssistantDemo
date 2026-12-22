@@ -8,17 +8,22 @@
   4. сохранение ответа в кэш и в историю диалога (SQLite).
 
 ask_question возвращает только текст ответа; факт обращения к кэшу
-выводится через logging.
+выводится через logging. Дополнительно каждый запрос записывается в
+отдельную базу данных SQLite (см. query_log.QueryLogStore): момент времени,
+пользователь, вопрос, ответ, время генерации, статус операции и, при
+возникновении ошибки, её подробности.
 """
 from __future__ import annotations
 
 import logging
+import time
 
 from config import Config
 
 from .cache import Cache, question_key
 from .embeddings import Embedder
 from .llm import ask
+from .query_log import QueryLogStore, RequestStatus
 from .rate_limit import RateLimitError, RateLimiter
 from .storage import VectorStorage, create_storage
 
@@ -42,6 +47,9 @@ class RagAssistant:
             per_minute=config.max_questions_per_minute,
             per_day=config.max_questions_per_day,
         )
+        # Журнал запросов: отдельная база SQLite (id, момент времени, пользователь,
+        # вопрос, ответ, время генерации, статус операции, подробности ошибки)
+        self._query_log = QueryLogStore(config.log_db_path)
         # История диалога восстанавливается из SQLite (последние history_size пар)
         self._history: list[tuple[str, str]] = self._cache.get_history(config.history_size)
 
@@ -54,47 +62,78 @@ class RagAssistant:
         Момент каждого вопроса фиксируется в SQLite: один пользователь может
         задать не более max_questions_per_minute вопросов в минуту и не более
         max_questions_per_day в сутки (иначе — RateLimitError).
+
+        Каждый запрос (успешный, отклонённый по лимиту или завершившийся
+        ошибкой) дополнительно записывается в журнал запросов (QueryLogStore):
+        момент времени, пользователь, вопрос, ответ, время генерации, статус
+        операции и, при ошибке, её подробности.
         """
+        started = time.monotonic()
+
         # 0. Проверяем лимит частоты и фиксируем момент задавания вопроса
         if not self._rate_limiter.allow(uid):
-            raise RateLimitError(
+            message = (
                 "Слишком много вопросов: не более "
                 f"{self.config.max_questions_per_minute} в минуту и "
                 f"{self.config.max_questions_per_day} в сутки. Попробуйте позже."
             )
+            self._log_query(uid, question, RequestStatus.REJECTED, started, error=message)
+            raise RateLimitError(message)
 
-        key = question_key(question, uid)
+        try:
+            key = question_key(question, uid)
 
-        # 1. Сначала ищем ответ в кэше
-        cached = self._cache.get(key)
-        if cached is not None:
-            self._push_history(question, cached)
-            logger.info("Ответ взят из кэша")
-            return cached
+            # 1. Сначала ищем ответ в кэше
+            cached = self._cache.get(key)
+            if cached is not None:
+                self._push_history(question, cached)
+                logger.info("Ответ взят из кэша")
+                self._log_query(uid, question, RequestStatus.CACHE, started, answer=cached)
+                return cached
 
-        # 2. Ищем релевантные чанки в векторном хранилище
-        query_embedding = self._embedder.embed_query(question)
-        chunks = self._storage.search(query_embedding, top_k=self.config.top_k)
-        if not chunks:
-            logger.warning("По вопросу не найдено релевантных фрагментов в базе знаний")
-            return "По вашему вопросу не найдено релевантных фрагментов в базе знаний."
+            # 2. Ищем релевантные чанки в векторном хранилище
+            query_embedding = self._embedder.embed_query(question)
+            chunks = self._storage.search(query_embedding, top_k=self.config.top_k)
+            if not chunks:
+                logger.warning("По вопросу не найдено релевантных фрагментов в базе знаний")
+                answer = "По вашему вопросу не найдено релевантных фрагментов в базе знаний."
+                self._log_query(
+                    uid,
+                    question,
+                    RequestStatus.ERROR,
+                    started,
+                    answer=answer,
+                    error="По вопросу не найдено релевантных фрагментов в базе знаний",
+                )
+                return answer
 
-        print(f"Найдено фрагментов: {len(chunks)}")
-        for i, chunk in enumerate(chunks, 1):
-            preview = " ".join(chunk.text.split())[:130]
-            print(
-                f"  {i}. [{chunk.source}#{chunk.index}] "
-                f"(сходство ~{1 - chunk.distance:.3f}): {preview}..."
+            print(f"Найдено фрагментов: {len(chunks)}")
+            for i, chunk in enumerate(chunks, 1):
+                preview = " ".join(chunk.text.split())[:130]
+                print(
+                    f"  {i}. [{chunk.source}#{chunk.index}] "
+                    f"(сходство ~{1 - chunk.distance:.3f}): {preview}..."
+                )
+
+            # 3. Передаём вопрос, найденные чанки и историю диалога в LLM
+            answer = ask(self.config, question, chunks, self._history)
+            logger.info("Ответ сформирован через LLM")
+
+            # 4. Сохраняем ответ в кэш и в историю диалога
+            self._cache.set(key, question, answer)
+            self._push_history(question, answer)
+            self._log_query(uid, question, RequestStatus.LLM, started, answer=answer)
+            return answer
+        except Exception as exc:  # noqa: BLE001
+            # Любая ошибка на любом шаге попадёт в журнал с подробностями
+            self._log_query(
+                uid,
+                question,
+                RequestStatus.ERROR,
+                started,
+                error=str(exc) or exc.__class__.__name__,
             )
-
-        # 3. Передаём вопрос, найденные чанки и историю диалога в LLM
-        answer = ask(self.config, question, chunks, self._history)
-        logger.info("Ответ сформирован через LLM")
-
-        # 4. Сохраняем ответ в кэш и в историю диалога
-        self._cache.set(key, question, answer)
-        self._push_history(question, answer)
-        return answer
+            raise
 
     def answer_with_contexts(self, question: str) -> tuple[str, list[str]]:
         """
@@ -117,8 +156,36 @@ class RagAssistant:
         self._history = self._history[-self.config.history_size :]
         self._cache.add_history(question, answer)
 
+    def _log_query(
+        self,
+        uid: str,
+        question: str,
+        status: RequestStatus,
+        started: float,
+        answer: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        """Записывает запрос в журнал (отдельная БД SQLite).
+
+        Ошибка записи в журнал не должна мешать формированию ответа, поэтому
+        исключения здесь только логируются через logging.
+        """
+        generation_time_ms = int((time.monotonic() - started) * 1000)
+        try:
+            self._query_log.log(
+                uid=uid,
+                question=question,
+                status=status,
+                answer=answer,
+                generation_time_ms=generation_time_ms,
+                error=error,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("Не удалось записать запрос в журнал")
+
     def close(self) -> None:
-        """Закрывает соединения с векторным хранилищем, кэшем и журналом лимитов."""
+        """Закрывает соединения с хранилищем, кэшем, журналом лимитов и журналом запросов."""
         self._storage.close()
         self._cache.close()
         self._rate_limiter.close()
+        self._query_log.close()

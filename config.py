@@ -80,6 +80,7 @@ class Config:
     data_dir: Path                # каталог с файлами базы знаний (*.txt, *.html)
     cache_db_path: Path           # файл SQLite-кэша ответов на вопросы
     users_db_path: Path           # файл SQLite с зарегистрированными пользователями
+    log_db_path: Path             # файл SQLite-журнала запросов пользователей
     flask_secret_key: str         # ключ подписи сессий Flask (FLASK_SECRET_KEY из .env)
     top_k: int                    # сколько релевантных чанков передавать в LLM
     history_size: int             # сколько последних пар «вопрос-ответ» передавать в LLM
@@ -187,6 +188,9 @@ class Config:
             ).resolve(),
             users_db_path=Path(
                 _env("USERS_DB_PATH", "./users.sqlite3") or "./users.sqlite3"
+            ).resolve(),
+            log_db_path=Path(
+                _env("LOG_DB_PATH", "./query_log.sqlite3") or "./query_log.sqlite3"
             ).resolve(),
             flask_secret_key=_env("FLASK_SECRET_KEY", "") or "",
             top_k=top_k,
