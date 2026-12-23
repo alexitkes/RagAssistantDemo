@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+
+{% block title %}Доступ запрещён — RAG-ассистент{% endblock %}
+
+{% block page_title %}Доступ запрещён{% endblock %}
+{% block page_subtitle %}Для просмотра этой страницы нужны права администратора.{% endblock %}
+
+{% block content %}
+<div class="error">
+  Просматривать журнал запросов может только пользователь с ролью
+  <strong>Admin</strong>.
+</div>
+
+<p class="form-footer"><a href="{{ url_for('index') }}">Вернуться в чат</a></p>
+{% endblock %}

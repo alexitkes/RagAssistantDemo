@@ -7,7 +7,7 @@ RAG-ассистент: веб-приложение на Flask с регистр
   2. поддерживает регистрацию (уникальный e-mail, отображаемое имя, пароль
      с подтверждением) и вход по e-mail и паролю; пользователи хранятся
      в SQLite (файл задаётся настройкой USERS_DB_PATH), каждому присваивается
-     числовой id;
+     числовой id и роль (Customer или Admin; по умолчанию Customer);
   3. доступ к чату с ИИ-ассистентом есть только у зарегистрированных
      пользователей: на главной странице форма для ввода вопроса; после
      отправки вопрос передаётся в RagAssistant.ask_question, а в качестве
@@ -22,6 +22,8 @@ RAG-ассистент: веб-приложение на Flask с регистр
   6. страница просмотра журнала запросов (/logs) с фильтрацией по дате записи
      (или диапазону дат), идентификатору пользователя и статусу завершения
      операции; данные читаются из журнала QueryLogStore (файл LOG_DB_PATH).
+     Доступ к странице разрешён только пользователям с ролью Admin;
+     остальным возвращается ответ 403 (страница forbidden.html).
 
 Конфигурация читается классом Config из config.py (переменные — в файле .env,
 шаблон — .env.example).
@@ -35,10 +37,14 @@ RAG-ассистент: веб-приложение на Flask с регистр
     историю диалога, поэтому запросы обрабатываются последовательно;
   * пароли хранятся только в виде хэшей (werkzeug.security);
   * сессии подписываются ключом FLASK_SECRET_KEY из .env (если не задан,
-    ключ генерируется случайно при каждом запуске).
+    ключ генерируется случайно при каждом запуске);
+  * роль пользователя можно изменить из командной строки:
+    python web_assistant.py --set-role user@example.com Admin
+    (после этого пользователю нужно войти заново, чтобы обновить сессию).
 """
 from __future__ import annotations
 
+import argparse
 import atexit
 import functools
 import logging
@@ -56,6 +62,7 @@ from rag.users import (
     EmailAlreadyUsedError,
     User,
     UserError,
+    UserRole,
     UserStore,
     validate_password,
 )
@@ -137,10 +144,16 @@ def _current_user() -> User | None:
     user_id = session.get("user_id")
     if user_id is None:
         return None
+    try:
+        role = UserRole.parse(session.get("user_role", UserRole.CUSTOMER.value))
+    except UserError:
+        # Некорректное значение в сессии трактуем как минимальные права
+        role = UserRole.CUSTOMER
     return User(
         id=int(user_id),
         email=str(session.get("user_email", "")),
         display_name=str(session.get("user_display_name", "")),
+        role=role,
     )
 
 
@@ -151,6 +164,30 @@ def login_required(view):
     def wrapped(*args, **kwargs):
         if _current_user() is None:
             return redirect(url_for("login", next=request.path))
+        return view(*args, **kwargs)
+
+    return wrapped
+
+
+def admin_required(view):
+    """Декоратор: доступ только для вошедших пользователей с ролью Admin.
+
+    Неавторизованных отправляет на страницу входа, а пользователей без прав
+    администратора — на страницу с ошибкой 403.
+    """
+
+    @functools.wraps(view)
+    def wrapped(*args, **kwargs):
+        user = _current_user()
+        if user is None:
+            return redirect(url_for("login", next=request.path))
+        if not user.is_admin:
+            logger.warning(
+                "[id_%d] Отказано в доступе к %s (требуется роль Admin)",
+                user.id,
+                request.path,
+            )
+            return render_template("forbidden.html"), 403
         return view(*args, **kwargs)
 
     return wrapped
@@ -194,6 +231,8 @@ def index() -> str:
         "index.html",
         display_name=user.display_name,
         user_email=user.email,
+        role=user.role.value,
+        is_admin=user.is_admin,
         question=question,
         answer=answer,
         error=error,
@@ -211,7 +250,7 @@ def _validate_iso_date(value: str) -> str | None:
 
 
 @app.route("/logs", methods=["GET"])
-@login_required
+@admin_required
 def logs() -> str:
     """Журнал запросов: фильтрация по дате, идентификатору пользователя и статусу."""
     user = _current_user()
@@ -253,6 +292,7 @@ def logs() -> str:
         "logs.html",
         display_name=user.display_name,
         user_email=user.email,
+        role=user.role.value,
         date_from=date_from,
         date_to=date_to,
         uid=uid,
@@ -325,7 +365,12 @@ def login() -> str:
                 session["user_id"] = user.id
                 session["user_email"] = user.email
                 session["user_display_name"] = user.display_name
-                logger.info("[%s] Пользователь вошёл", f"id_{user.id}")
+                session["user_role"] = user.role.value
+                logger.info(
+                    "[%s] Пользователь вошёл (роль %s)",
+                    f"id_{user.id}",
+                    user.role.value,
+                )
                 next_url = request.args.get("next") or url_for("index")
                 # Разрешаем редирект только на внутренние страницы
                 if not next_url.startswith("/"):
@@ -354,6 +399,20 @@ def main() -> None:
         datefmt="%H:%M:%S",
     )
 
+    parser = argparse.ArgumentParser(
+        description="RAG-ассистент: веб-приложение Flask и управление ролями.",
+    )
+    parser.add_argument(
+        "--set-role",
+        nargs=2,
+        metavar=("EMAIL", "ROLE"),
+        help=(
+            "назначить пользователю роль (Customer или Admin) и выйти; "
+            "например: --set-role user@example.com Admin"
+        ),
+    )
+    args = parser.parse_args()
+
     # Проверяем конфигурацию, создаём ассистента и хранилище пользователей
     # до запуска сервера, чтобы ошибки настроек были видны сразу,
     # а не при первом запросе.
@@ -368,6 +427,18 @@ def main() -> None:
         )
 
     store = get_user_store()
+
+    # Режим управления ролями: меняем роль пользователя и завершаем работу
+    if args.set_role:
+        email, role_value = args.set_role
+        try:
+            user = store.set_role(email, role_value)
+        except UserError as exc:
+            print(f"Ошибка: {exc}")
+            raise SystemExit(1)
+        print(f"Роль пользователя {user.email} изменена на {user.role.value}.")
+        return
+
     print(f"Зарегистрированных пользователей: {store.count_users()}")
 
     try:

@@ -5,7 +5,8 @@
 {% block nav %}
 <nav>
   Вы вошли как <strong>{{ display_name }}</strong>
-  ({{ user_email }}) · <a href="{{ url_for('logs') }}">Журнал запросов</a> ·
+  ({{ user_email }}) · роль: {{ role }}{% if is_admin %} ·
+  <a href="{{ url_for('logs') }}">Журнал запросов</a>{% endif %} ·
   <a href="{{ url_for('logout') }}">Выйти</a>
 </nav>
 {% endblock %}
