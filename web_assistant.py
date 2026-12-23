@@ -18,7 +18,10 @@ RAG-ассистент: веб-приложение на Flask с регистр
       вопроса; над ответом отдельным блоком отображается заданный вопрос;
   5. HTML-страницы (чат, регистрация, вход) вынесены в каталог templates/
      (Jinja2-шаблоны, наследуются от templates/base.html, где собраны общие
-     стили формы).
+     стили формы);
+  6. страница просмотра журнала запросов (/logs) с фильтрацией по дате записи
+     (или диапазону дат), идентификатору пользователя и статусу завершения
+     операции; данные читаются из журнала QueryLogStore (файл LOG_DB_PATH).
 
 Конфигурация читается классом Config из config.py (переменные — в файле .env,
 шаблон — .env.example).
@@ -41,11 +44,13 @@ import functools
 import logging
 import secrets
 import threading
+from datetime import date
 
 from flask import Flask, redirect, render_template, request, session, url_for
 
 from config import Config, ConfigError
 from rag.assistant import RagAssistant
+from rag.query_log import QueryLogStore, RequestStatus
 from rag.rate_limit import RateLimitError
 from rag.users import (
     EmailAlreadyUsedError,
@@ -67,6 +72,7 @@ app = Flask(__name__)
 # конфигурации увидеть сразу при запуске (см. main()).
 _assistant: RagAssistant | None = None
 _user_store: UserStore | None = None
+_query_log: QueryLogStore | None = None
 _services_lock = threading.Lock()
 
 
@@ -99,15 +105,28 @@ def get_user_store() -> UserStore:
     return _user_store
 
 
+def get_query_log() -> QueryLogStore:
+    """Возвращает QueryLogStore (журнал запросов), создавая его при первом обращении."""
+    global _query_log
+    if _query_log is None:
+        with _services_lock:
+            if _query_log is None:
+                _query_log = QueryLogStore(get_config().log_db_path)
+    return _query_log
+
+
 def _close_services() -> None:
-    """Закрывает соединения ассистента и хранилища пользователей."""
-    global _assistant, _user_store
+    """Закрывает соединения ассистента, хранилища пользователей и журнала запросов."""
+    global _assistant, _user_store, _query_log
     if _assistant is not None:
         _assistant.close()
         _assistant = None
     if _user_store is not None:
         _user_store.close()
         _user_store = None
+    if _query_log is not None:
+        _query_log.close()
+        _query_log = None
 
 
 atexit.register(_close_services)
@@ -177,6 +196,69 @@ def index() -> str:
         user_email=user.email,
         question=question,
         answer=answer,
+        error=error,
+    )
+
+
+def _validate_iso_date(value: str) -> str | None:
+    """Проверяет дату формата ГГГГ-ММ-ДД; возвращает её или None, если пусто/некорректно."""
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        return None
+
+
+@app.route("/logs", methods=["GET"])
+@login_required
+def logs() -> str:
+    """Журнал запросов: фильтрация по дате, идентификатору пользователя и статусу."""
+    user = _current_user()
+
+    date_from = (request.args.get("date_from") or "").strip()
+    date_to = (request.args.get("date_to") or "").strip()
+    uid = (request.args.get("uid") or "").strip()
+    status = (request.args.get("status") or "").strip()
+
+    statuses = [item.value for item in RequestStatus]
+    if status and status not in statuses:
+        status = ""
+
+    # Проверяем формат дат и корректность диапазона
+    valid_from = _validate_iso_date(date_from)
+    valid_to = _validate_iso_date(date_to)
+    error: str | None = None
+    if date_from and valid_from is None:
+        error = "Дата «с» указана в неверном формате (ожидается ГГГГ-ММ-ДД)."
+    elif date_to and valid_to is None:
+        error = "Дата «по» указана в неверном формате (ожидается ГГГГ-ММ-ДД)."
+    elif valid_from and valid_to and valid_from > valid_to:
+        error = "Дата «с» не может быть позже даты «по»."
+
+    entries = []
+    if error is None:
+        try:
+            entries = get_query_log().search(
+                date_from=valid_from,
+                date_to=valid_to,
+                uid=uid or None,
+                status=status or None,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("Не удалось прочитать журнал запросов")
+            error = "Не удалось прочитать журнал запросов. Попробуйте позже."
+
+    return render_template(
+        "logs.html",
+        display_name=user.display_name,
+        user_email=user.email,
+        date_from=date_from,
+        date_to=date_to,
+        uid=uid,
+        status=status,
+        statuses=statuses,
+        entries=entries,
         error=error,
     )
 

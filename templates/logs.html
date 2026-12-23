@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+
+{% block title %}Журнал запросов — RAG-ассистент{% endblock %}
+
+{% block nav %}
+<nav>
+  Вы вошли как <strong>{{ display_name }}</strong>
+  ({{ user_email }}) · <a href="{{ url_for('index') }}">Чат</a> ·
+  <a href="{{ url_for('logout') }}">Выйти</a>
+</nav>
+{% endblock %}
+
+{% block page_title %}Журнал запросов{% endblock %}
+{% block page_subtitle %}Просмотр журнала запросов с фильтрацией по дате записи (или диапазону дат), идентификатору пользователя и статусу завершения операции.{% endblock %}
+
+{% block content %}
+<form class="filters" method="get" action="{{ url_for('logs') }}">
+  <div class="filter-field">
+    <label for="date_from">Дата с:</label>
+    <input type="date" id="date_from" name="date_from" value="{{ date_from }}">
+  </div>
+
+  <div class="filter-field">
+    <label for="date_to">Дата по:</label>
+    <input type="date" id="date_to" name="date_to" value="{{ date_to }}">
+  </div>
+
+  <div class="filter-field">
+    <label for="uid">Идентификатор пользователя:</label>
+    <input type="text" id="uid" name="uid" value="{{ uid }}" placeholder="например, id_1">
+  </div>
+
+  <div class="filter-field">
+    <label for="status">Статус операции:</label>
+    <select id="status" name="status">
+      <option value="">— все —</option>
+      {% for option in statuses %}
+      <option value="{{ option }}"{% if option == status %} selected{% endif %}>{{ option }}</option>
+      {% endfor %}
+    </select>
+  </div>
+
+  <div class="filter-actions">
+    <button type="submit">Показать</button>
+    <a class="reset-link" href="{{ url_for('logs') }}">Сбросить</a>
+  </div>
+</form>
+
+{% if entries %}
+<p class="result-count">Найдено записей: {{ entries|length }}</p>
+<div class="table-wrap">
+  <table class="logs-table">
+    <thead>
+      <tr>
+        <th>#</th>
+        <th>Время (UTC)</th>
+        <th>Пользователь</th>
+        <th>Вопрос</th>
+        <th>Статус</th>
+        <th>Время, мс</th>
+        <th>Ответ / ошибка</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for entry in entries %}
+      <tr>
+        <td>{{ entry.id }}</td>
+        <td class="nowrap">{{ entry.created_at_display }}</td>
+        <td class="nowrap">{{ entry.uid }}</td>
+        <td class="question-cell">{{ entry.question }}</td>
+        <td>
+          <span class="status status-{{ entry.status_class }}">{{ entry.status }}</span>
+        </td>
+        <td class="nowrap">{{ entry.generation_time_ms if entry.generation_time_ms is not none else "—" }}</td>
+        <td class="answer-cell">
+          {% if entry.error %}
+          <span class="error-text">{{ entry.error }}</span>
+          {% elif entry.answer %}
+          {{ entry.answer }}
+          {% else %}
+          —
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<p class="empty">Записи по заданным условиям не найдены.</p>
+{% endif %}
+{% endblock %}

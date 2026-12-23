@@ -23,6 +23,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -41,6 +42,43 @@ class RequestStatus(str, Enum):
     CACHE = "ответ получен из кэша"
     REJECTED = "запрос отклонен"
     ERROR = "произошла ошибка при попытке дать ответ"
+
+
+# Короткие CSS-суффиксы для оформления статуса на странице журнала
+_STATUS_CLASSES = {
+    RequestStatus.LLM.value: "llm",
+    RequestStatus.CACHE.value: "cache",
+    RequestStatus.REJECTED.value: "rejected",
+    RequestStatus.ERROR.value: "error",
+}
+
+
+@dataclass(frozen=True)
+class QueryLogEntry:
+    """Одна запись журнала запросов (строка таблицы query_log)."""
+
+    id: int
+    created_at: str
+    uid: str
+    question: str
+    answer: str | None
+    generation_time_ms: int | None
+    status: str
+    error: str | None
+
+    @property
+    def created_at_display(self) -> str:
+        """Момент времени в формате ГГГГ-ММ-ДД ЧЧ:ММ:СС (UTC)."""
+        try:
+            moment = datetime.fromisoformat(self.created_at)
+        except ValueError:
+            return self.created_at
+        return moment.strftime("%Y-%m-%d %H:%M:%S")
+
+    @property
+    def status_class(self) -> str:
+        """CSS-класс статуса: llm / cache / rejected / error (или пустая строка)."""
+        return _STATUS_CLASSES.get(self.status, "")
 
 
 class QueryLogStore:
@@ -110,6 +148,64 @@ class QueryLogStore:
             )
             self._conn.commit()
         return int(cursor.lastrowid)
+
+    def search(
+        self,
+        *,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        uid: str | None = None,
+        status: str | None = None,
+        limit: int = 500,
+    ) -> list[QueryLogEntry]:
+        """Возвращает записи журнала по заданным фильтрам (свежие — первыми).
+
+        date_from / date_to — границы диапазона по дате записи (ГГГГ-ММ-ДД,
+        включительно); если задана только одна граница, фильтр работает как
+        поиск по конкретной дате. uid — подстрока идентификатора пользователя;
+        status — точное значение статуса операции (см. RequestStatus); limit —
+        максимальное число возвращаемых записей. Пустые (None) параметры
+        фильтрацию по соответствующему полю отключают.
+        """
+        clauses: list[str] = []
+        params: list[object] = []
+        if date_from:
+            clauses.append("substr(created_at, 1, 10) >= ?")
+            params.append(date_from)
+        if date_to:
+            clauses.append("substr(created_at, 1, 10) <= ?")
+            params.append(date_to)
+        if uid:
+            clauses.append("uid LIKE ?")
+            params.append(f"%{uid}%")
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+
+        query = (
+            "SELECT id, created_at, uid, question, answer, "
+            "generation_time_ms, status, error FROM query_log"
+        )
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [
+            QueryLogEntry(
+                id=int(row[0]),
+                created_at=str(row[1]),
+                uid=str(row[2]),
+                question=str(row[3]),
+                answer=row[4],
+                generation_time_ms=row[5],
+                status=str(row[6]),
+                error=row[7],
+            )
+            for row in rows
+        ]
 
     def close(self) -> None:
         """Закрывает соединение с базой журнала."""
